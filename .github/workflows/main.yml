@@ -1,0 +1,87 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SIGNING_STORE_PASSWORD: releasekey
+  SIGNING_KEY_ALIAS: release
+  SIGNING_KEY_PASSWORD: releasekey
+  APP_NAME: OpenInGallery
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project (if uploaded as a zip)
+        run: |
+          ZIP=$(find . -maxdepth 2 -name "*.zip" -not -path "./.git/*" | head -1)
+          if [ -n "$ZIP" ]; then
+            echo "Found $ZIP, extracting..."
+            rm -rf _src && mkdir -p _src
+            unzip -o -q "$ZIP" -d _src
+            DIR=$(dirname "$(find _src -name settings.gradle.kts -not -path '*/__MACOSX/*' | head -1)")
+          else
+            DIR=$(dirname "$(find . -name settings.gradle.kts -not -path "./.git/*" | head -1)")
+          fi
+          if [ -z "$DIR" ] || [ ! -f "$DIR/settings.gradle.kts" ]; then
+            echo "Could not find settings.gradle.kts"; exit 1
+          fi
+          echo "Project folder: $DIR"
+          echo "PROJECT_DIR=$DIR" >> $GITHUB_ENV
+
+      - name: Permanent signing key (created once, then reused forever)
+        run: |
+          if [ ! -f signing/release.keystore ]; then
+            mkdir -p signing
+            if [ -f "$PROJECT_DIR/signing/release.keystore" ]; then
+              echo "Using the key that came in the zip"
+              cp "$PROJECT_DIR/signing/release.keystore" signing/release.keystore
+            else
+              echo "Creating a new permanent key"
+              keytool -genkeypair -v -keystore signing/release.keystore \
+                -storetype PKCS12 -alias "$SIGNING_KEY_ALIAS" \
+                -storepass "$SIGNING_STORE_PASSWORD" -keypass "$SIGNING_KEY_PASSWORD" \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Steven Senjaya, O=Personal, C=ID"
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signing/release.keystore
+            git commit -m "Add permanent signing key [skip ci]"
+            git push
+          else
+            echo "Reusing signing/release.keystore from the repo"
+          fi
+          echo "SIGNING_STORE_FILE=$GITHUB_WORKSPACE/signing/release.keystore" >> $GITHUB_ENV
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleRelease --stacktrace
+
+      - name: Rename APK
+        run: cp "$PROJECT_DIR/app/build/outputs/apk/release/app-release.apk" "$APP_NAME.apk"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ${{ env.APP_NAME }} build ${{ github.run_number }}
+          files: ${{ env.APP_NAME }}.apk
+          make_latest: true
